@@ -19,10 +19,13 @@ from telegram.ext import Application, ContextTypes
 # ============================================================
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL",
+    "deepseek/deepseek-chat-v3-0324:free",
+)
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
 LOCAL_TZ = timezone("Asia/Riyadh")
 ALGERIA_TZ = timezone("Africa/Algiers")
@@ -244,6 +247,8 @@ def _post_system_instruction(prompt_type: str) -> str:
 
     return (
         "أنت كاتب إيماني بليغ وذو أسلوب شعري هادئ وعميق. "
+        "اكتب بلغة عربية فصيحة راقية وممتازة، بتركيب نحوي سليم وبلاغة عالية، "
+        "وفي حالة اللهجة الجزائرية اكتبها سليمة ومفهومة ومحترمة. "
         "اكتب منشوراً متكاملاً غير مبتور، بحيث تكون آخر جملة مكتملة المعنى دون حشو أو إطناب. "
         "ابتعد عن التكرار والقوالب الجاهزة المستهلكة، "
         "وغيّر المقدمات والأساليب والصور التعبيرية في كل مرة، "
@@ -294,9 +299,9 @@ def _fallback_content(prompt_type):
 
 
 # ============================================================
-# Grok
+# OpenRouter
 # ============================================================
-def _grok_output_text(response_data: dict) -> str:
+def _openrouter_output_text(response_data: dict) -> str:
     direct_text = response_data.get("output_text")
     if isinstance(direct_text, str) and direct_text.strip():
         return direct_text.strip()
@@ -315,12 +320,12 @@ def _grok_output_text(response_data: dict) -> str:
     return "".join(text_parts).strip()
 
 
-def _grok_chat(
+def _openrouter_chat(
     prompt_text: str,
     system_instruction: str | None = None,
 ) -> str:
-    if not GROQ_API_KEY:
-        raise RuntimeError("المتغير GROQ_API_KEY غير مضبوط في Railway.")
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("المتغير OPENROUTER_API_KEY غير مضبوط في Railway.")
 
     input_messages = []
     if system_instruction:
@@ -328,18 +333,20 @@ def _grok_chat(
     input_messages.append({"role": "user", "content": prompt_text})
 
     payload = {
-        "model": GROQ_MODEL,
+        "model": OPENROUTER_MODEL,
         "messages": input_messages,
         "temperature": 0.9,
     }
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
+        "HTTP-Referer": "https://rihanna-channel.bot",
+        "X-Title": "Rihanna Channel Bot",
     }
 
     try:
         with httpx.Client(timeout=120) as client:
-            response = client.post(GROQ_API_URL, headers=headers, json=payload)
+            response = client.post(OPENROUTER_API_URL, headers=headers, json=payload)
 
             if response.status_code in (400, 404):
                 try:
@@ -348,7 +355,7 @@ def _grok_chat(
                     error_body = {}
                 error_details = error_body.get("error") if isinstance(error_body, dict) else None
                 if isinstance(error_details, dict) and error_details.get("code") == "model_not_found":
-                    available_response = client.get(GROQ_MODELS_URL, headers=headers)
+                    available_response = client.get(OPENROUTER_MODELS_URL, headers=headers)
                     if available_response.status_code == 200:
                         available_data = available_response.json()
                         available_items = available_data.get("data", []) if isinstance(available_data, dict) else []
@@ -358,10 +365,10 @@ def _grok_chat(
                             if isinstance(item, dict) and isinstance(item.get("id"), str)
                         }
                         preferred_ids = [
-                            "llama-3.1-8b-instant",
-                            "llama-3.3-70b-versatile",
-                            "openai/gpt-oss-20b",
-                            "openai/gpt-oss-120b",
+                            "deepseek/deepseek-chat-v3-0324:free",
+                            "meta-llama/llama-3.3-70b-instruct",
+                            "qwen/qwen-2.5-72b-instruct",
+                            "google/gemini-2.0-flash-001",
                         ]
                         fallback_model = next(
                             (model_id for model_id in preferred_ids if model_id in available_ids),
@@ -369,31 +376,35 @@ def _grok_chat(
                         )
                         if fallback_model and fallback_model != payload["model"]:
                             payload["model"] = fallback_model
-                            response = client.post(GROQ_API_URL, headers=headers, json=payload)
+                            response = client.post(
+                                OPENROUTER_API_URL,
+                                headers=headers,
+                                json=payload,
+                            )
     except httpx.HTTPError as error:
-        raise RuntimeError(f"تعذر الاتصال بخدمة Groq: {error}") from error
+        raise RuntimeError(f"تعذر الاتصال بخدمة OpenRouter: {error}") from error
 
     if response.status_code >= 400:
         try:
             error_body = response.json()
         except ValueError:
             error_body = response.text[:300]
-        raise RuntimeError(f"فشل Groq ({response.status_code}): {error_body}")
+        raise RuntimeError(f"فشل OpenRouter ({response.status_code}): {error_body}")
 
     try:
         response_data = response.json()
     except ValueError as error:
-        raise RuntimeError("أعاد Groq استجابة غير صالحة.") from error
+        raise RuntimeError("أعاد OpenRouter استجابة غير صالحة.") from error
 
-    text = _grok_output_text(response_data)
+    text = _openrouter_output_text(response_data)
     if not text:
-        raise RuntimeError("أعاد Groq نصاً فارغاً.")
+        raise RuntimeError("أعاد OpenRouter نصاً فارغاً.")
     return text
 
 
 def _sync_generate_post(prompt_text, prompt_type, known_hashes):
     for attempt in range(1, 5):
-        text = _grok_chat(
+        text = _openrouter_chat(
             prompt_text,
             system_instruction=_post_system_instruction(prompt_type),
         )
@@ -424,7 +435,7 @@ async def generate_content(prompt_type):
         if fallback:
             fallback_hash = content_hash(fallback)
             if fallback_hash not in known_hashes:
-                print(f"⚠️ تعذر Groq ({error})، سيتم استخدام المحتوى الجاهز لـ {prompt_type}.")
+                print(f"⚠️ تعذر OpenRouter ({error})، سيتم استخدام المحتوى الجاهز لـ {prompt_type}.")
                 return fallback
         raise
 
