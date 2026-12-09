@@ -1,4 +1,4 @@
 python-telegram-bot[job-queue]
 pytz
 hijri-converter
-google-genai
+httpx
