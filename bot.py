@@ -22,7 +22,7 @@ CHANNEL_ID = os.getenv("CHANNEL_ID")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_MODEL = os.getenv(
     "OPENROUTER_MODEL",
-    "deepseek/deepseek-chat-v3-0324:free",
+    "qwen/qwen-2.5-72b-instruct:free",
 )
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -354,7 +354,10 @@ def _openrouter_chat(
                 except ValueError:
                     error_body = {}
                 error_details = error_body.get("error") if isinstance(error_body, dict) else None
-                if isinstance(error_details, dict) and error_details.get("code") == "model_not_found":
+                if isinstance(error_details, dict) and (
+                    error_details.get("code") in {"model_not_found", 404, "404"}
+                    or "model" in str(error_details.get("message", "")).lower()
+                ):
                     available_response = client.get(OPENROUTER_MODELS_URL, headers=headers)
                     if available_response.status_code == 200:
                         available_data = available_response.json()
@@ -365,10 +368,9 @@ def _openrouter_chat(
                             if isinstance(item, dict) and isinstance(item.get("id"), str)
                         }
                         preferred_ids = [
-                            "deepseek/deepseek-chat-v3-0324:free",
-                            "meta-llama/llama-3.3-70b-instruct",
-                            "qwen/qwen-2.5-72b-instruct",
-                            "google/gemini-2.0-flash-001",
+                            "qwen/qwen-2.5-72b-instruct:free",
+                            "openrouter/free",
+                            "qwen/qwen-2-7b-instruct:free",
                         ]
                         fallback_model = next(
                             (model_id for model_id in preferred_ids if model_id in available_ids),
