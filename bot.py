@@ -35,6 +35,22 @@ VOLUME_MOUNT_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"))
 MEMORY_FILE = VOLUME_MOUNT_PATH / "posted_history.json"
 MEMORY_LOCK = asyncio.Lock()
 
+# عدد كلمات كل منشور (دون التاريخ والخاتمة)
+TARGET_WORDS = 160
+MIN_WORDS = 150
+MAX_WORDS = 170
+MAX_ATTEMPTS = 5
+
+# استطلاع يُرسل تحت كل تذكير صيام
+FASTING_POLL_OPTIONS = [
+    "نعم، نويت الصيام بإذن الله 🤍",
+    "ليس هذه المرة، ادعين لي 🤲",
+]
+FASTING_POLLS = {
+    "siyam_ithnayn": "أخواتي، هل تنوين صيام يوم الإثنين غداً؟",
+    "siyam_khamis": "أخواتي، هل تنوين صيام يوم الخميس غداً؟",
+}
+
 # ============================================================
 # أدوات مساعدة
 # ============================================================
@@ -73,6 +89,10 @@ def _clean_post_text(text: str) -> str:
     cleaned = re.sub(r"([\u064B-\u065F\u0670])\1+", r"\1", cleaned)
     cleaned = re.sub(r"(?m)^#{1,6}\s*", "", cleaned)
     return cleaned.strip()
+
+
+def word_count(text: str) -> int:
+    return sum(1 for word in text.split() if any(char.isalnum() for char in word))
 
 
 def content_hash(text: str) -> str:
@@ -244,6 +264,12 @@ def _post_system_instruction(prompt_type: str) -> str:
             "اكتب موعظة إيمانية عميقة وهادئة ومطمئنة بأسلوب أدبي قريب من منشورات القناة، "
             "واجعلها مناسبة لبداية النهار وتملأ القلب أملاً ورضاً وعزيمة هادئة. "
         )
+    elif prompt_type in FASTING_POLLS:
+        style_rule = (
+            "اكتب بنبرة هادئة ومطمئنة، فيها سكينة وطمأنينة وهدوء نفسي، دون تخويف أو إلحاح، "
+            "وخاطب الأخوات بلطف. لا تذكر من الأحاديث إلا ما ورد في الطلب، "
+            "ولا تكتب سؤال استطلاع ولا خيارات. "
+        )
 
     return (
         "أنت كاتب إيماني بليغ وذو أسلوب شعري هادئ وعميق. "
@@ -255,6 +281,7 @@ def _post_system_instruction(prompt_type: str) -> str:
         "ولا تُلحق المنشور بأي تاريخ أو هجري أو خاتمة خارجية. "
         "اكتب النص plain text فقط دون نجوم أو علامات Markdown أو عناوين مزخرفة. "
         + style_rule
+        + f"طول المنشور {TARGET_WORDS} كلمة بالضبط. "
     )
 
 
@@ -273,6 +300,10 @@ PROMPTS = {
         "اكتب موعظة إيمانية عميقة وهادئة ومطمئنة عن موضوع متجدد كل يوم، مثل الرجاء بالله أو جبر القلوب أو الصبر أو التوبة أو أثر الدعاء، واجعلها قريبة من الناس.",
     "mawiza_08":
         "اكتب موعظة إيمانية صباحية عميقة وهادئة ومطمئنة عن موضوع متجدد كل يوم، مثل بداية جديدة أو حسن الظن بالله أو الشكر أو السعي الطيب، واجعلها قريبة من الناس.",
+    "siyam_ithnayn":
+        "اكتب تذكيراً للأخوات بصيام يوم الإثنين غداً. يمكنك ذكر أن النبي صلى الله عليه وسلم سُئل عن صوم الإثنين فقال: (ذاك يوم ولدت فيه) رواه مسلم، وأنه قال: (تعرض الأعمال يوم الإثنين والخميس فأحب أن يعرض عملي وأنا صائم) رواه الترمذي.",
+    "siyam_khamis":
+        "اكتب تذكيراً للأخوات بصيام يوم الخميس غداً. يمكنك ذكر أن النبي صلى الله عليه وسلم قال: (تعرض الأعمال يوم الإثنين والخميس فأحب أن يعرض عملي وأنا صائم) رواه الترمذي.",
 }
 
 
@@ -405,20 +436,47 @@ def _openrouter_chat(
 
 
 def _sync_generate_post(prompt_text, prompt_type, known_hashes):
-    for attempt in range(1, 5):
-        text = _openrouter_chat(
-            prompt_text,
-            system_instruction=_post_system_instruction(prompt_type),
-        )
+    closest_text = None
+    closest_count = 0
+    last_error = None
+    request_text = prompt_text
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            text = _openrouter_chat(
+                request_text,
+                system_instruction=_post_system_instruction(prompt_type),
+            )
+        except RuntimeError as error:
+            last_error = error
+            print(f"⚠️ فشل الطلب (محاولة {attempt}/{MAX_ATTEMPTS}): {error}")
+            continue
         text = _clean_post_text(text)
 
         if content_hash(text) in known_hashes:
-            print(f"⚠️ منشور مكرر (محاولة {attempt}/4)، سيتم طلب نص جديد.")
+            print(f"⚠️ منشور مكرر (محاولة {attempt}/{MAX_ATTEMPTS})، سيتم طلب نص جديد.")
             continue
 
-        print(f"✅ منشور جديد | محاولة {attempt}")
-        return text
+        count = word_count(text)
+        if MIN_WORDS <= count <= MAX_WORDS:
+            print(f"✅ منشور جديد | محاولة {attempt} | {count} كلمة")
+            return text
 
+        if closest_text is None or abs(count - TARGET_WORDS) < abs(closest_count - TARGET_WORDS):
+            closest_text, closest_count = text, count
+        print(f"⚠️ طول المنشور {count} كلمة (محاولة {attempt}/{MAX_ATTEMPTS}).")
+        request_text = (
+            f"{prompt_text}\n\nمحاولتك السابقة كانت {count} كلمة. "
+            f"اكتب منشوراً من {TARGET_WORDS} كلمة."
+        )
+
+    # لا نفوّت موعد النشر بسبب الطول: ننشر أقرب نص إلى العدد المطلوب
+    if closest_text:
+        print(f"✅ منشور جديد | أقرب طول: {closest_count} كلمة")
+        return closest_text
+
+    if last_error:
+        raise last_error
     raise RuntimeError("تعذر إنشاء منشور جديد غير مكرر بعد عدة محاولات.")
 
 
@@ -479,173 +537,9 @@ async def send_daily_post(
         print(f"📤 {label}...")
         text = _clean_post_text(await generate_content(prompt_type))
         claim_key = f"{prompt_type}:{datetime.now(LOCAL_TZ).date().isoformat()}"
-        return await _send_claimed_post(bot, prompt_type, label, text, claim_key)
+        sent = await _send_claimed_post(bot, prompt_type, label, text, claim_key)
     except Exception as error:
         print(f"❌ خطأ في النشر ({label}): {error}")
         return False
 
-
-# ============================================================
-# وظائف JobQueue
-# ============================================================
-async def job_azkar_sabah(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "azkar_sabah",
-        "أذكار الصباح"
-    )
-
-
-async def job_stories_sabah(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "stories_sabah",
-        "قصة الظهر"
-    )
-
-
-async def job_azkar_masa(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "azkar_masa",
-        "أذكار المساء"
-    )
-
-
-async def job_stories_masa(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "stories_masa",
-        "قصة الليل"
-    )
-
-
-async def job_qiyam_layl(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "qiyam_layl",
-        "تذكير قيام الليل"
-    )
-
-
-async def job_mawiza_20(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "mawiza_20",
-        "الموعظة الإيمانية المسائية"
-    )
-
-
-async def job_mawiza_08(context: ContextTypes.DEFAULT_TYPE):
-    await send_daily_post(
-        context.bot,
-        "mawiza_08",
-        "الموعظة الإيمانية الصباحية"
-    )
-
-
-async def job_qiyam_layl_startup_once(context: ContextTypes.DEFAULT_TYPE):
-    # نشر لمرة واحدة عند التشغيل، لأن موعد التذكير المجدول قد يكون قد فات.
-    if await _memory_has_posted_today("qiyam_layl"):
-        print("✅ تذكير قيام الليل منشور اليوم، لا حاجة لنشره الآن.")
-        return
-    await send_daily_post(context.bot, "qiyam_layl", "تذكير قيام الليل (عند التشغيل)")
-
-
-# ============================================================
-# ما بعد التهيئة
-# ============================================================
-async def post_init(application: Application):
-    bot = application.bot
-    jq = application.job_queue
-
-    try:
-        bot_info = await bot.get_me()
-        channel = await bot.get_chat(
-            CHANNEL_ID
-        )
-        channel_member = await bot.get_chat_member(
-            channel.id,
-            bot_info.id
-        )
-        print(
-            f"✅ Telegram متصل: @{bot_info.username} | "
-            f"القناة: {channel.title or channel.id} | "
-            f"حالة البوت: {channel_member.status}"
-        )
-    except Exception as error:
-        print(
-            "⚠️ تعذر التحقق من اتصال Telegram "
-            f"أو صلاحيات القناة: {error}"
-        )
-
-    # الوظائف اليومية الثابتة
-    # عند إعادة التشغيل لا يُنشر أي شيء فوراً، بل ينتظر البوت موعده المجدول التالي.
-    tz = LOCAL_TZ
-    jq.run_daily(
-        job_azkar_sabah,
-        time=dtime(6, 0, tzinfo=tz),
-        name="azkar_sabah"
-    )
-    jq.run_daily(
-        job_stories_sabah,
-        time=dtime(12, 0, tzinfo=tz),
-        name="stories_sabah"
-    )
-    jq.run_daily(
-        job_azkar_masa,
-        time=dtime(17, 0, tzinfo=tz),
-        name="azkar_masa"
-    )
-    jq.run_daily(
-        job_stories_masa,
-        time=dtime(22, 30, tzinfo=tz),
-        name="stories_masa"
-    )
-    jq.run_daily(
-        job_qiyam_layl,
-        time=dtime(2, 0, tzinfo=ALGERIA_TZ),
-        name="qiyam_layl_algeria"
-    )
-    jq.run_daily(
-        job_mawiza_20,
-        time=dtime(20, 0, tzinfo=ALGERIA_TZ),
-        name="mawiza_20_algeria"
-    )
-    jq.run_daily(
-        job_mawiza_08,
-        time=dtime(8, 0, tzinfo=ALGERIA_TZ),
-        name="mawiza_08_algeria"
-    )
-
-    jq.run_once(
-        job_qiyam_layl_startup_once,
-        when=10,
-        name="qiyam_layl_startup_once",
-    )
-
-    print(f"✅ الذاكرة الدائمة تعمل على: {MEMORY_FILE}")
-    print("✅ تم تسجيل الوظائف اليومية + تذكير قيام الليل لمرة واحدة عند التشغيل.")
-
-
-# ============================================================
-# نقطة الانطلاق
-# ============================================================
-def main():
-    print("🚀 بدء تشغيل البوت...")
-
-    application = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .build()
-    )
-
-    print("✅ البوت مخصص للنشر المجدول فقط، ولن يرد على رسائل المجموعة.")
-    application.run_polling(
-        drop_pending_updates=True
-    )
-
-
-if __name__ == "__main__":
-    main()
+    if sent and 
